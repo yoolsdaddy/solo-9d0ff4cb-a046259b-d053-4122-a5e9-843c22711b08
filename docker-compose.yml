@@ -1,13 +1,14 @@
 services:
   h3-drill:
     build: .
-    image: h3-line-switch-drill:latest
-    container_name: h3-line-switch-drill
+    image: h3-dual-protocol-drill:latest
+    container_name: h3-dual-protocol-drill
     ports:
+      # FastAPI control plane + Swagger UI
       - "8000:8000"
-      # The drill client and the HTTP/3 server talk over the container's
-      # loopback, so UDP 4433 does not have to be published to the host.
-      # Publish it anyway for packet-level inspection from the host.
+      # HTTPS origin (HTTP/1.1): Alt-Svc bootstrap + fallback upload
+      - "8443:8443/tcp"
+      # HTTP/3 upload endpoint (UDP), advertised by the origin via Alt-Svc
       - "4433:4433/udp"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/')"]

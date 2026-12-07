@@ -13,7 +13,9 @@ COPY app ./app
 
 # FastAPI control plane + Swagger UI
 EXPOSE 8000
-# HTTP/3 upload endpoint (UDP)
+# HTTPS origin (HTTP/1.1): Alt-Svc bootstrap + fallback upload
+EXPOSE 8443/tcp
+# HTTP/3 upload endpoint (UDP), advertised through Alt-Svc
 EXPOSE 4433/udp
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -1,12 +1,19 @@
-"""Drill client: uploads a sample diagnostics package over one HTTP/3
-connection and one request stream, and performs an in-flight "line switch"
-onto a second UDP source port.
+"""Dual-protocol diagnostics-package upload drill.
 
-Success criterion (as required by the drill): the server must receive
-subsequent file bytes from the new source port while the same QUIC
-connection and the same request stream keep being used.  If no new-line
-byte is observed before the configured deadline, the switch is reported as
-failed and the upload continues over the old line.
+The drill models the inspection tablet's full decision chain:
+
+1. Bootstrap against the HTTPS origin over HTTP/1.1 and read its
+   ``Alt-Svc`` header; cache the advertised same-host HTTP/3 endpoint and
+   its ``ma`` validity window.
+2. Before uploading, check the cache: HTTP/3 is only eligible while the
+   advertisement is still valid and points at the same host.
+3. If eligible, attempt the QUIC handshake within a fixed time budget.
+   A handshake that does not complete in time (e.g. UDP blackhole) means
+   falling back to the origin's HTTP/1.1 upload path.
+4. Once an HTTP/3 upload *request* has been sent, a missing receipt is
+   reported as "unconfirmed"; the package is never re-sent over another
+   protocol (no double submission).
+5. Both paths land the real file and the server verifies SHA-256.
 """
 
 from __future__ import annotations
@@ -21,244 +28,350 @@ from datetime import datetime, timezone
 
 from aioquic.h3.connection import H3Connection
 from aioquic.h3.events import DataReceived, HeadersReceived
-from aioquic.quic.events import ConnectionTerminated, HandshakeCompleted, QuicEvent
+from aioquic.quic.events import ConnectionTerminated, QuicEvent
 
-from .quic_paths import DualPathProtocol, build_client_quic_connection
-from .state import DrillStore
+from . import http1_client
+from .altsvc import AltSvcCache
+from .h3_client import BlackholeClientProtocol, open_h3_connection
+from .origin import H3_ADVERTISED_PORT, ORIGIN_HOST, ORIGIN_PORT
+from .state import DrillStore, now_iso
 
-SERVER_HOST = "127.0.0.1"
-SERVER_PORT = 4433
-OLD_LINE = "old"
-NEW_LINE = "new"
+UPLOAD_PATH = "/upload"
+ALTSVC_PATH = "/alt-svc"
 
 
 @dataclass
 class DrillParams:
     file_size: int = 256 * 1024
-    chunk_size: int = 8 * 1024
-    # Switch the line once this many payload bytes have been uploaded.
-    switch_after_bytes: int = 64 * 1024
-    blackout_new_line: bool = False
-    switch_timeout_seconds: float = 4.0
-    # Pacing between chunks keeps individual "file bytes" observable instead
-    # of having the whole upload collapse into a single datagram burst.
-    chunk_interval_seconds: float = 0.05
+    handshake_timeout_seconds: float = 3.0
+    receipt_timeout_seconds: float = 4.0
+    altsvc_ma_seconds: int = 3600
+    force_altsvc_expired: bool = False
+    udp_blackhole: bool = False
+    h3_no_receipt: bool = False
+    chunk_interval_seconds: float = 0.01
+    scenario: str = "normal"
+    # Test-only: announce a wrong x-expected-sha256 so the server must answer
+    # 400 on whichever protocol carries the upload.
+    tamper_checksum: bool = False
+
+
+def _ms(start: float, end: float) -> int:
+    return int(round((end - start) * 1000))
 
 
 class DrillRunner:
-    def __init__(self, store: DrillStore, params: DrillParams, drill_id: str | None = None) -> None:
+    def __init__(
+        self, store: DrillStore, params: DrillParams, drill_id: str | None = None
+    ) -> None:
         self._store = store
         self._params = params
         self._drill_id = drill_id or uuid.uuid4().hex[:12]
-        self._protocol: DualPathProtocol | None = None
+        self._package_id = "pkg-" + uuid.uuid4().hex[:16]
+        self._cache = AltSvcCache()
+        # H3 response state
+        self._protocol: BlackholeClientProtocol | None = None
         self._http: H3Connection | None = None
         self._stream_id: int | None = None
         self._response_status: int | None = None
         self._response_body = bytearray()
-        self._done_event = asyncio.Event()
+        self._response_done = asyncio.Event()
         self._terminated: ConnectionTerminated | None = None
 
     # -- public entry point ---------------------------------------------------
 
     async def run(self) -> dict:
         p = self._params
-        store = self._store
-        store.init_drill(
+        self._store.init_drill(
             drill_id=self._drill_id,
+            package_id=self._package_id,
+            scenario=p.scenario,
             file_size=p.file_size,
-            chunk_size=p.chunk_size,
-            switch_after_bytes=p.switch_after_bytes,
-            blackout_new_line=p.blackout_new_line,
-            switch_timeout_seconds=p.switch_timeout_seconds,
+            handshake_timeout_seconds=p.handshake_timeout_seconds,
+            receipt_timeout_seconds=p.receipt_timeout_seconds,
+            altsvc_ma_seconds=p.altsvc_ma_seconds,
+            force_altsvc_expired=p.force_altsvc_expired,
+            udp_blackhole=p.udp_blackhole,
+            h3_no_receipt=p.h3_no_receipt,
+            chunk_interval_seconds=p.chunk_interval_seconds,
         )
-        loop = asyncio.get_running_loop()
         try:
-            await self._connect(loop)
-            await self._upload()
-            await self._wait_for_response()
-            snap = store.snapshot()
-            ok = bool(snap["server"]["checksum_ok"])
-            store.finish("completed" if ok else "checksum_failed")
+            payload = os.urandom(p.file_size)
+            expected_digest = hashlib.sha256(payload).hexdigest()
+            announced_digest = (
+                "00" * 32 if p.tamper_checksum else expected_digest
+            )
+
+            await self._discover_alt_svc()
+            if p.force_altsvc_expired and self._cache.get() is not None:
+                # Simulate a tablet whose cached advertisement has aged past
+                # its ma window by the time it uploads.
+                entry = self._cache.get()
+                assert entry is not None
+                entry.expires_at = datetime.now(timezone.utc)
+                self._store.update_altsvc(
+                    expires_at=entry.expires_at.isoformat(timespec="milliseconds"),
+                )
+            usable, reason = self._cache.is_usable(ORIGIN_HOST)
+            entry = self._cache.get()
+            valid_at_upload = bool(entry is not None and usable)
+            self._store.update_altsvc(valid_at_upload_time=valid_at_upload)
+
+            if not usable:
+                await self._fallback_http1(payload, announced_digest, reason)
+                self._finish_from_receipt("http1")
+                return self._store.snapshot()
+
+            assert entry is not None
+            h3_host = entry.service.host
+            h3_port = entry.service.port
+            self._store.update_decision(
+                attempted_protocol="h3",
+                detail=(
+                    f"Alt-Svc valid; attempting HTTP/3 at {h3_host}:{h3_port} "
+                    f"(handshake budget {p.handshake_timeout_seconds}s)"
+                ),
+            )
+
+            try:
+                await self._connect_h3(h3_host, h3_port)
+            except Exception as exc:  # noqa: BLE001 - any failure => fallback
+                self._store.update_handshake(
+                    succeeded=False,
+                    detail=f"{type(exc).__name__}: {exc}",
+                )
+                self._store.update_decision(
+                    used_protocol="http1",
+                    fallback_reason=(
+                        f"QUIC handshake not completed in time / entry "
+                        f"unreachable: {type(exc).__name__}"
+                    ),
+                    detail=(
+                        "falling back to the origin HTTP/1.1 upload path; "
+                        "no HTTP/3 request was ever sent"
+                    ),
+                )
+                await self._fallback_http1(payload, announced_digest, None)
+                self._finish_from_receipt("http1")
+                return self._store.snapshot()
+
+            # Handshake OK -> the HTTP/3 request is committed.
+            self._store.update_decision(
+                used_protocol="h3",
+                detail="QUIC handshake completed; sending the HTTP/3 upload request",
+            )
+            await self._upload_h3(payload, announced_digest)
+            await self._await_h3_receipt()
+            self._finalize_h3()
         except Exception as exc:  # noqa: BLE001 - surface any failure in status
-            store.finish("error", error=f"{type(exc).__name__}: {exc}")
+            self._store.finish("error", error=f"{type(exc).__name__}: {exc}")
             raise
         finally:
             if self._protocol is not None:
                 try:
                     self._protocol.close()
-                    await asyncio.wait_for(self._protocol.wait_closed(), timeout=2.0)
+                    await asyncio.wait_for(
+                        self._protocol.wait_closed(), timeout=2.0
+                    )
                 except Exception:
                     pass
-                self._protocol.close_all_sockets()
-        return store.snapshot()
+        return self._store.snapshot()
 
-    # -- connection setup -----------------------------------------------------
+    # -- step 1: Alt-Svc discovery over HTTP/1.1 ------------------------------
 
-    async def _connect(self, loop: asyncio.AbstractEventLoop) -> None:
-        quic = build_client_quic_connection()
-        self._protocol = DualPathProtocol(
-            quic,
-            on_path_event=self._on_path_event,
-            quic_event_handler=self.quic_event_received,
-            drop_counter=self._store.add_dropped_outbound,
-            blackout_state=self._store.set_blackout,
+    async def _discover_alt_svc(self) -> None:
+        resp = await http1_client.async_get(
+            ORIGIN_HOST, ORIGIN_PORT, ALTSVC_PATH
         )
-        old_port = await self._protocol.bind_line(loop, OLD_LINE)
-        new_port = await self._protocol.bind_line(loop, NEW_LINE)
-        # The second socket stays idle until the switch; the old one is active.
-        self._protocol.activate(OLD_LINE)
-
-        self._store.update(
-            old_source_port=old_port,
-            new_source_port=new_port,
+        raw = resp.header("alt-svc")
+        self._store.update_altsvc(raw_header=raw)
+        if not raw:
+            self._store.update_decision(
+                detail="origin returned no Alt-Svc header on the bootstrap request"
+            )
+            return
+        entry = self._cache.store(raw, ORIGIN_HOST)
+        if entry is None:
+            return
+        svc = entry.service
+        same_host = svc.host == ORIGIN_HOST
+        self._store.update_altsvc(
+            alpn=svc.alpn,
+            host=svc.host,
+            port=svc.port,
+            ma_seconds=svc.ma_seconds,
+            fetched_at=entry.fetched_at.isoformat(timespec="milliseconds"),
+            expires_at=entry.expires_at.isoformat(timespec="milliseconds"),
+            same_host_as_origin=same_host,
         )
-        self._protocol.connect((SERVER_HOST, SERVER_PORT))
-        await self._protocol.wait_connected()
+
+    # -- step 2: QUIC handshake with a hard time budget -----------------------
+
+    async def _connect_h3(self, host: str, port: int) -> None:
+        p = self._params
+        started = time.monotonic()
+        self._store.update_handshake(
+            started_at=now_iso(),
+            deadline_seconds=p.handshake_timeout_seconds,
+            succeeded=None,
+        )
+        self._protocol, quic = await open_h3_connection(
+            host=host,
+            port=port,
+            handshake_timeout=p.handshake_timeout_seconds,
+            blackhole=p.udp_blackhole,
+            quic_event_handler=self._quic_event,
+        )
+        completed = time.monotonic()
         self._http = H3Connection(quic)
-        self._store.update(
-            client_connection_id_hex=quic.host_cid.hex(),
+        self._store.update_handshake(
+            completed_at=now_iso(),
+            succeeded=True,
+            elapsed_ms=_ms(started, completed),
+            detail="QUIC + TLS handshake completed, ALPN negotiated h3",
         )
 
-    # -- upload + switch ------------------------------------------------------
+    # -- step 3a: HTTP/3 upload + receipt wait -------------------------------
 
-    async def _upload(self) -> None:
+    async def _upload_h3(self, payload: bytes, expected_digest: str) -> None:
         assert self._protocol is not None and self._http is not None
         p = self._params
-
-        # Deterministic sample data (reproducible SHA-256), generated lazily.
-        payload = os.urandom(p.file_size)
-        expected_digest = hashlib.sha256(payload).hexdigest()
-
         self._stream_id = self._protocol.quic_connection.get_next_available_stream_id()
-        self._store.update(request_stream_id=self._stream_id)
         self._http.send_headers(
             stream_id=self._stream_id,
             headers=[
                 (b":method", b"POST"),
                 (b":scheme", b"https"),
-                (b":authority", f"{SERVER_HOST}:{SERVER_PORT}".encode()),
-                (b":path", b"/upload"),
+                (b":authority", f"{ORIGIN_HOST}:{H3_ADVERTISED_PORT}".encode()),
+                (b":path", UPLOAD_PATH.encode()),
                 (b"content-type", b"application/octet-stream"),
-                (b"content-length", str(p.file_size).encode()),
+                (b"content-length", str(len(payload)).encode()),
+                (b"x-package-id", self._package_id.encode()),
                 (b"x-expected-sha256", expected_digest.encode()),
             ],
         )
         self._protocol.transmit()
 
         sent = 0
-        switch_phase = "pending"  # pending -> probing -> success | failed
-        deadline: float | None = None
-
-        while sent < p.file_size:
-            # Trigger the switch at the configured offset.
-            if switch_phase == "pending" and sent >= p.switch_after_bytes:
-                await self._start_switch()
-                switch_phase = "probing"
-                deadline = (
-                    asyncio.get_running_loop().time() + p.switch_timeout_seconds
-                )
-                self._store.update_switch(deadline_at=_iso_from_loop_time(deadline))
-
-            chunk = payload[sent : sent + p.chunk_size]
-            assert self._stream_id is not None
+        total = len(payload)
+        while sent < total:
+            chunk = payload[sent : sent + 8192]
             self._http.send_data(
                 stream_id=self._stream_id,
                 data=chunk,
-                end_stream=(sent + len(chunk) >= p.file_size),
+                end_stream=(sent + len(chunk) >= total),
             )
             self._protocol.transmit()
-            # Attribute the bytes we just enqueued to the line that carried them.
-            active_port = (
-                self._store.snapshot()["new_source_port"]
-                if self._protocol.active_line == NEW_LINE
-                else self._store.snapshot()["old_source_port"]
-            )
-            self._store.add_client_sent(active_port, len(chunk))
+            self._store.add_client_sent(len(chunk))
             sent += len(chunk)
+            if p.chunk_interval_seconds:
+                await asyncio.sleep(p.chunk_interval_seconds)
+        self._store.update_client(upload_finished_sending=True)
 
-            if switch_phase == "probing":
-                # The switch only counts once the server actually got bytes
-                # on the new source port.
-                snap = self._store.snapshot()
-                new_port = snap["new_source_port"]
-                got_new_line_bytes = (
-                    snap["server"]["bytes_received_by_port"].get(str(new_port), 0) > 0
-                )
-                if got_new_line_bytes:
-                    switch_phase = "success"
-                    self._store.update_switch(
-                        result="success",
-                        detail=(
-                            "server received subsequent file bytes on the new "
-                            "source port; same connection and request stream"
-                        ),
-                    )
-                elif asyncio.get_running_loop().time() >= deadline:
-                    # Timeout: declare the switch failed and move traffic back
-                    # to the old line so the original upload can continue.
-                    await self._fallback_to_old_line()
-                    switch_phase = "failed"
-            await asyncio.sleep(p.chunk_interval_seconds)
-
-        if switch_phase == "probing":
-            # Upload finished before the new line ever proved itself.
-            await self._fallback_to_old_line()
-
-    async def _start_switch(self) -> None:
-        assert self._protocol is not None
-        store = self._store
-        store.update_switch(
-            started_at=_iso_now(),
-            result=None,
-            detail=None,
+    async def _await_h3_receipt(self) -> None:
+        p = self._params
+        started = time.monotonic()
+        self._store.update_receipt(
+            awaited=True,
+            received=None,
+            timeout_seconds=p.receipt_timeout_seconds,
         )
-        if self._params.blackout_new_line:
-            self._protocol.set_blackout(NEW_LINE, True)
-            store.update_switch(detail="new line blacked out in both directions")
-        self._protocol.activate(NEW_LINE)
-        # A PING elicits an acknowledgement and exercises the new path
-        # immediately (PATH_CHALLENGE/RESPONSE happens inside aioquic).
-        # Under a blackout the PING can never be answered, so bound the wait.
         try:
-            await asyncio.wait_for(self._protocol.ping(), timeout=1.0)
-        except Exception as exc:  # noqa: BLE001
-            store.update_switch(detail=f"probe ping not answered: {exc!r}")
-        store.update_switch(switched_at=_iso_now())
-
-    async def _fallback_to_old_line(self) -> None:
-        assert self._protocol is not None
-        # Restore visibility of the old line (it was never blacked out) and
-        # route all traffic back through it.
-        self._protocol.set_blackout(NEW_LINE, False)
-        self._protocol.activate(OLD_LINE)
-        self._store.update_switch(
-            result="failed_fallback",
-            detail=(
-                "no new-line byte received before timeout; "
-                "continuing the original upload on the old line"
-            ),
-            fell_back_at=_iso_now(),
-        )
-
-    # -- response handling ----------------------------------------------------
-
-    async def _wait_for_response(self) -> None:
-        assert self._protocol is not None
-        try:
-            await asyncio.wait_for(self._done_event.wait(), timeout=15.0)
+            await asyncio.wait_for(
+                self._response_done.wait(), timeout=p.receipt_timeout_seconds
+            )
         except asyncio.TimeoutError:
-            if self._terminated is not None:
-                raise ConnectionError(
-                    f"QUIC connection terminated: {self._terminated.reason_phrase}"
-                )
-            raise TimeoutError("timed out waiting for the HTTP/3 response")
-
-    def quic_event_received(self, event: QuicEvent) -> None:
-        if isinstance(event, HandshakeCompleted):
+            elapsed = _ms(started, time.monotonic())
+            why = (
+                "the QUIC connection was closed without an HTTP response"
+                if self._terminated is not None
+                else "no receipt arrived before the timeout"
+            )
+            self._store.update_receipt(
+                received=False,
+                elapsed_ms=elapsed,
+            )
+            # Hard rule: an HTTP/3 request without a receipt is "unconfirmed"
+            # and must NOT be re-sent over HTTP/1.1.
+            self._store.update_decision(
+                used_protocol="h3",
+                fallback_reason=None,
+                detail=(
+                    f"HTTP/3 upload request sent and all bytes delivered, but "
+                    f"{why}; reported unconfirmed, no protocol-switch resend"
+                ),
+            )
+            self._store.finish("unconfirmed")
             return
+        elapsed = _ms(started, time.monotonic())
+        self._store.update_receipt(
+            received=True,
+            status=self._response_status,
+            elapsed_ms=elapsed,
+        )
+
+    def _finalize_h3(self) -> None:
+        # Only finalize when the receipt wait did not already finish the drill.
+        snap = self._store.snapshot()
+        if snap["phase"] != "running":
+            return
+        srv = snap["servers"]["h3"]
+        self._store.finish(
+            "completed" if srv.get("checksum_ok") else "checksum_failed"
+        )
+
+    # -- step 3b: HTTP/1.1 fallback upload ------------------------------------
+
+    async def _fallback_http1(
+        self, payload: bytes, expected_digest: str, cache_reason: str | None
+    ) -> None:
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(len(payload)),
+            "x-package-id": self._package_id,
+            "x-expected-sha256": expected_digest,
+        }
+        self._store.update_decision(
+            attempted_protocol=(
+                self._store.snapshot()["decision"]["attempted_protocol"] or "http1"
+            ),
+            used_protocol="http1",
+        )
+        if cache_reason is not None:
+            self._store.update_decision(
+                fallback_reason=cache_reason,
+                detail="using the origin HTTP/1.1 upload path directly",
+            )
+        self._store.add_client_sent(len(payload))
+        resp = await http1_client.async_post(
+            ORIGIN_HOST,
+            ORIGIN_PORT,
+            UPLOAD_PATH,
+            body=payload,
+            headers=headers,
+        )
+        self._store.update_client(upload_finished_sending=True)
+        self._store.update_receipt(
+            awaited=True,
+            received=True,
+            status=resp.status,
+        )
+
+    def _finish_from_receipt(self, protocol: str) -> None:
+        snap = self._store.snapshot()
+        if snap["phase"] != "running":
+            return
+        block = snap["servers"][protocol]
+        self._store.finish(
+            "completed" if block.get("checksum_ok") else "checksum_failed"
+        )
+
+    # -- QUIC/H3 event handling ----------------------------------------------
+
+    def _quic_event(self, event: QuicEvent) -> None:
         if isinstance(event, ConnectionTerminated):
             self._terminated = event
-            self._done_event.set()
+            self._response_done.set()
             return
         if self._http is None:
             return
@@ -270,24 +383,4 @@ class DrillRunner:
             elif isinstance(http_event, DataReceived):
                 self._response_body.extend(http_event.data)
                 if http_event.stream_ended:
-                    self._done_event.set()
-
-    # -- diagnostics ----------------------------------------------------------
-
-    def _on_path_event(self, kind: str, label: str, info) -> None:
-        # Hook kept for future packet-level tracing; status data comes from
-        # the shared DrillStore.
-        pass
-
-
-def _iso_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-
-
-def _iso_from_loop_time(loop_time: float) -> str:
-    """Convert an asyncio loop time into a wall-clock ISO timestamp."""
-    loop = asyncio.get_running_loop()
-    wall = time.time() + (loop_time - loop.time())
-    return datetime.fromtimestamp(wall, tz=timezone.utc).isoformat(
-        timespec="milliseconds"
-    )
+                    self._response_done.set()

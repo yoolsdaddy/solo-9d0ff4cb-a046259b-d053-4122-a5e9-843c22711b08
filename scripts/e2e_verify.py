@@ -1,15 +1,19 @@
-"""End-to-end verification of a drill via the FastAPI control plane only.
+"""End-to-end verification of the Alt-Svc dual-protocol drill.
 
-Runs both required scenarios:
+Drives the system exclusively through the FastAPI control plane (the way an
+operator would use the Swagger UI at /docs) and asserts the required
+behaviour:
 
-1. normal switch  - the server must receive post-switch bytes from the new
-   UDP source port on the same connection/stream, and SHA-256 must match;
-2. blackout switch - the new line is dead both ways; the drill must report
-   ``failed_fallback`` and finish the upload over the old line with a matching
-   SHA-256.
-
-Only the HTTP control API is used, so this exercises the system like an
-operator would.
+1. normal upload        - Alt-Svc cached, QUIC handshake within the budget,
+                          upload over HTTP/3, receipt + SHA-256 OK;
+2. handshake fallback   - UDP blackhole: the handshake cannot complete in
+                          time, so the tablet uploads over the origin's
+                          HTTP/1.1; no HTTP/3 request was ever sent;
+3. missing receipt      - HTTP/3 server collects the whole file but never
+                          answers: the result is "unconfirmed" and the
+                          package is NOT re-sent over the other protocol;
+4. expired advertisement- cached Alt-Svc past its ma: direct HTTP/1.1;
+5. checksum failure     - tampered digest: the used server answers 400.
 """
 
 from __future__ import annotations
@@ -21,6 +25,8 @@ import urllib.error
 import urllib.request
 
 BASE = "http://127.0.0.1:8000"
+
+TERMINAL_PHASES = ("completed", "unconfirmed", "checksum_failed", "error")
 
 
 def call(method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
@@ -42,7 +48,7 @@ def call_retry(
     method: str,
     path: str,
     payload: dict | None = None,
-    retries: int = 20,
+    retries: int = 30,
     interval: float = 0.5,
 ) -> tuple[int, dict]:
     """Retry while the previous drill is still tearing down (HTTP 409)."""
@@ -55,15 +61,11 @@ def call_retry(
     return last
 
 
-def wait_until_done(drill_id: str, timeout: float = 30.0) -> dict:
+def wait_until_done(drill_id: str, timeout: float = 40.0) -> dict:
     deadline = time.time() + timeout
     while time.time() < deadline:
         _, status = call("GET", "/drill/status")
-        if status.get("drill_id") == drill_id and status["phase"] in (
-            "completed",
-            "checksum_failed",
-            "error",
-        ):
+        if status.get("drill_id") == drill_id and status["phase"] in TERMINAL_PHASES:
             return status
         time.sleep(0.2)
     raise AssertionError("drill did not finish in time")
@@ -78,92 +80,185 @@ def check(condition: bool, message: str) -> None:
 check.failures = 0  # type: ignore[attr-defined]
 
 
-def run_scenario(name: str, blackout: bool) -> dict:
-    print(f"--- scenario: {name} ---")
-    call_retry("POST", "/drill/reset")
-    code, body = call_retry(
-        "POST",
-        "/drill/start",
-        {
-            "file_size": 131072,
-            "chunk_size": 8192,
-            "switch_after_bytes": 32768,
-            "blackout_new_line": blackout,
-            "switch_timeout_seconds": 2.0,
-            "chunk_interval_seconds": 0.03,
-        },
-    )
-    check(code == 202, "drill accepted (HTTP 202)")
-    status = wait_until_done(body["drill_id"])
+def start_scenario(**config) -> dict:
+    call_retry("POST", "/drill/reset", {})
+    code, body = call_retry("POST", "/drill/start", config)
+    assert code == 202, f"drill not accepted: {code} {body}"
+    return wait_until_done(body["drill_id"])
 
-    check(status["phase"] == "completed", f"phase=completed (got {status['phase']})")
-    check(
-        status["old_source_port"] != status["new_source_port"],
-        "two distinct UDP source ports: "
-        f"{status['old_source_port']} vs {status['new_source_port']}",
-    )
-    check(status["request_stream_id"] == 0, "single request stream (id 0)")
 
-    srv = status["server"]
-    check(srv["upload_complete"], "server saw the complete upload")
+def assert_hex_sha256(s: dict, block: dict) -> None:
+    digest = block["actual_sha256"]
     check(
-        srv["bytes_received_total"] == status["file_size"],
-        f"all {status['file_size']} bytes accounted for on the server",
-    )
-    check(
-        srv["actual_sha256"] == srv["expected_sha256"] and srv["checksum_ok"],
-        "SHA-256 matches the digest the client announced",
-    )
-    check(srv["response_status"] == 200, "server answered HTTP 200")
-
-    # Independently verify the digest format is a real sha256 hex string.
-    check(
-        len(srv["actual_sha256"]) == 64
-        and all(c in "0123456789abcdef" for c in srv["actual_sha256"]),
+        isinstance(digest, str)
+        and len(digest) == 64
+        and all(c in "0123456789abcdef" for c in digest),
         "digest is a 64-char hex SHA-256",
     )
-    return status
+    check(
+        block["actual_sha256"] == block["expected_sha256"] and block["checksum_ok"],
+        "server-side SHA-256 matches the announced digest",
+    )
+    check(
+        block["bytes_received"] == s["file_size"],
+        f"server received all {s['file_size']} bytes",
+    )
+
+
+# ---------------------------------------------------------------------------
+
+
+def scenario_normal() -> None:
+    print("--- scenario 1: normal upload over HTTP/3 ---")
+    s = start_scenario(
+        scenario="normal",
+        file_size=131072,
+        handshake_timeout_seconds=3.0,
+        receipt_timeout_seconds=4.0,
+    )
+    check(s["phase"] == "completed", f"phase=completed (got {s['phase']})")
+
+    a = s["altsvc"]
+    check(a["raw_header"] is not None, "Alt-Svc header read from the HTTP/1.1 origin")
+    check(a["alpn"] == "h3", "advertised ALPN is h3")
+    check(a["same_host_as_origin"] is True, "advertised endpoint is same-host")
+    check(a["port"] == 4433, "advertised port cached (4433)")
+    check(a["valid_at_upload_time"] is True, "advertisement still valid at upload time")
+
+    d = s["decision"]
+    check(d["attempted_protocol"] == "h3" and d["used_protocol"] == "h3",
+          "actual protocol used: HTTP/3")
+    hs = s["client"]["handshake"]
+    check(hs["succeeded"] is True, "QUIC handshake succeeded within the budget")
+    check(
+        hs["elapsed_ms"] is not None and hs["elapsed_ms"] <= 3000,
+        f"handshake elapsed {hs['elapsed_ms']}ms <= 3000ms budget",
+    )
+
+    h3, h1 = s["servers"]["h3"], s["servers"]["http1"]
+    check(h3["request_count"] == 1, "H3 package request count = 1")
+    check(h1["request_count"] == 0, "HTTP/1.1 package request count = 0")
+    check(h3["upload_complete"] and h3["receipt_sent"] is True,
+          "H3 server completed the upload and sent a receipt")
+    assert_hex_sha256(s, h3)
+    r = s["client"]["receipt"]
+    check(r["received"] is True and r["status"] == 200,
+          "client got the HTTP/3 receipt (200)")
+    check(s["client"]["resend_attempted"] is False, "no resend performed")
+
+
+def scenario_blackhole() -> None:
+    print("--- scenario 2: UDP blackhole -> HTTP/1.1 handshake fallback ---")
+    s = start_scenario(
+        scenario="udp_blackhole",
+        file_size=131072,
+        handshake_timeout_seconds=1.5,
+        receipt_timeout_seconds=4.0,
+    )
+    check(s["phase"] == "completed", f"phase=completed (got {s['phase']})")
+    check(s["altsvc"]["valid_at_upload_time"] is True,
+          "advertisement valid, so HTTP/3 was eligible")
+
+    d = s["decision"]
+    check(d["attempted_protocol"] == "h3", "HTTP/3 was attempted first")
+    check(d["used_protocol"] == "http1", "actual protocol used: HTTP/1.1")
+    check(d["fallback_reason"] is not None and "handshake" in d["fallback_reason"],
+          f"fallback reason recorded: {d['fallback_reason']}")
+
+    hs = s["client"]["handshake"]
+    check(hs["succeeded"] is False, "QUIC handshake did not succeed")
+
+    h3, h1 = s["servers"]["h3"], s["servers"]["http1"]
+    check(h3["request_count"] == 0 and h3["bytes_received"] == 0,
+          "no HTTP/3 upload request ever reached the H3 server")
+    check(h1["request_count"] == 1, "HTTP/1.1 package request count = 1")
+    check(h1["receipt_sent"] is True and h1["response_status"] == 200,
+          "origin answered the HTTP/1.1 upload with 200")
+    assert_hex_sha256(s, h1)
+    check(s["client"]["receipt"]["received"] is True, "HTTP/1.1 receipt received")
+    check(s["client"]["resend_attempted"] is False, "no resend performed")
+
+
+def scenario_no_receipt() -> None:
+    print("--- scenario 3: HTTP/3 collects all bytes but sends no receipt ---")
+    s = start_scenario(
+        scenario="h3_no_receipt",
+        file_size=131072,
+        handshake_timeout_seconds=3.0,
+        receipt_timeout_seconds=2.0,
+    )
+    check(s["phase"] == "unconfirmed", f"phase=unconfirmed (got {s['phase']})")
+
+    d = s["decision"]
+    check(d["attempted_protocol"] == "h3" and d["used_protocol"] == "h3",
+          "the upload request really went over HTTP/3")
+    check(s["client"]["handshake"]["succeeded"] is True, "handshake had succeeded")
+    check(s["client"]["upload_finished_sending"] is True,
+          "client finished sending all file bytes")
+
+    h3, h1 = s["servers"]["h3"], s["servers"]["http1"]
+    check(h3["request_count"] == 1, "H3 server received the package once (count = 1)")
+    check(h3["bytes_received"] == s["file_size"], "all bytes really arrived")
+    check(h3["upload_complete"] is True, "server marks upload complete")
+    check(h3["checksum_ok"] is True, "server-side SHA-256 still verifies")
+    check(h3["receipt_sent"] is False and h3["response_status"] is None,
+          "server sent no receipt")
+    check(h1["request_count"] == 0,
+          "no fallback re-send: HTTP/1.1 request count stays 0")
+
+    r = s["client"]["receipt"]
+    check(r["awaited"] is True and r["received"] is False,
+          "client waited for a receipt and got none")
+    check(
+        r["elapsed_ms"] is not None and abs(r["elapsed_ms"] - 2000) <= 400,
+        f"receipt wait hit the {r['timeout_seconds']}s deadline ({r['elapsed_ms']}ms)",
+    )
+    check(s["client"]["resend_attempted"] is False,
+          "package was NOT re-sent over another protocol")
+
+
+def scenario_expired() -> None:
+    print("--- scenario 4: expired Alt-Svc -> direct HTTP/1.1 ---")
+    s = start_scenario(
+        scenario="altsvc_expired",
+        file_size=65536,
+        altsvc_ma_seconds=2,
+    )
+    check(s["phase"] == "completed", f"phase=completed (got {s['phase']})")
+    check(s["altsvc"]["valid_at_upload_time"] is False,
+          "cached advertisement reported expired at upload time")
+    check(s["decision"]["used_protocol"] == "http1",
+          "actual protocol used: HTTP/1.1")
+    check(s["client"]["handshake"]["succeeded"] is None,
+          "no QUIC handshake was even attempted")
+    check(s["servers"]["h3"]["request_count"] == 0, "H3 request count = 0")
+    check(s["servers"]["http1"]["request_count"] == 1, "HTTP/1.1 request count = 1")
+    assert_hex_sha256(s, s["servers"]["http1"])
+
+
+def scenario_checksum_failure() -> None:
+    print("--- scenario 5: tampered SHA-256 -> server 400 on the used path ---")
+    s = start_scenario(
+        scenario="normal",
+        file_size=32768,
+        tamper_checksum=True,
+    )
+    check(s["phase"] == "checksum_failed",
+          f"phase=checksum_failed (got {s['phase']})")
+    h3 = s["servers"]["h3"]
+    check(h3["request_count"] == 1, "H3 request count = 1")
+    check(h3["checksum_ok"] is False, "checksum recorded as failed")
+    check(h3["response_status"] == 400 and h3["receipt_sent"] is True,
+          "server still answered, with HTTP 400")
+    check(s["client"]["receipt"]["status"] == 400, "client received the 400 receipt")
 
 
 def main() -> int:
-    # Scenario 1: normal switch must succeed on the new line.
-    ok = run_scenario("normal switch", blackout=False)
-    by_port = ok["server"]["bytes_received_by_port"]
-    check(ok["switch"]["result"] == "success", "switch result=success")
-    check(
-        str(ok["new_source_port"]) in by_port
-        and by_port[str(ok["new_source_port"])] > 0,
-        "server received subsequent file bytes from the new source port",
-    )
-    check(
-        by_port.get(str(ok["old_source_port"]), 0) == ok["switch_after_bytes"],
-        "old line carries only the pre-switch bytes",
-    )
-
-    # Scenario 2: blackout must fail the switch and fall back to the old line.
-    bad = run_scenario("blackout, expect fallback", blackout=True)
-    by_port = bad["server"]["bytes_received_by_port"]
-    check(bad["switch"]["result"] == "failed_fallback", "switch result=failed_fallback")
-    check(
-        str(bad["new_source_port"]) not in by_port,
-        "server never received anything on the blacked-out new port",
-    )
-    check(
-        by_port.get(str(bad["old_source_port"]), 0) == bad["file_size"],
-        "the whole upload eventually arrived over the old line",
-    )
-    check(
-        bad["dropped_outbound_by_port"].get(str(bad["new_source_port"]), 0) > 0,
-        "outbound datagrams on the dead new line were counted as dropped",
-    )
-    check(bad["server"]["checksum_ok"], "checksum still OK after fallback")
-
-    # Same-connection evidence: client and server CIDs stay constant across
-    # the switch (one drill = one QUIC connection).
-    check(
-        ok["client_connection_id_hex"] and ok["server"]["connection_id_hex"],
-        "connection IDs recorded for continuity proof",
-    )
+    scenario_normal()
+    scenario_blackhole()
+    scenario_no_receipt()
+    scenario_expired()
+    scenario_checksum_failure()
 
     print()
     if check.failures:  # type: ignore[attr-defined]

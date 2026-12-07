@@ -1,49 +1,40 @@
-"""External observation helper for a drill run.
+"""Live observation aid for a dual-protocol drill run.
 
-Opens two *unconnected* UDP sockets bound to nothing special and instead uses
-/proc/net/udp + /proc/<pid>/net/udp counters to prove that traffic really
-flows on two distinct ephemeral source ports.  This script is a manual
-verification aid, not part of the service.
+Starts one drill through the control plane and polls ``/drill/status`` while
+it runs, printing the decision trail as it evolves: Alt-Svc discovery,
+handshake, chosen protocol, receipt and per-protocol server counters.
+
+Usage::
+
+    python scripts/observe_drill.py [normal|udp_blackhole|h3_no_receipt|altsvc_expired]
+
+Manual verification aid, not part of the service.
 """
 
 from __future__ import annotations
 
 import json
+import sys
 import time
+import urllib.error
 import urllib.request
 
 BASE = "http://127.0.0.1:8000"
+TERMINAL = ("completed", "unconfirmed", "checksum_failed", "error")
 
 
-def read_udp_table() -> dict[int, dict[str, int]]:
-    out: dict[int, dict[str, int]] = {}
-    for line in open("/proc/net/udp").read().splitlines()[1:]:
-        p = line.split()
-        local = p[1]
-        port = int(local.split(":")[1], 16)
-        out[port] = {
-            "tx_queue": int(p[4].split(":")[0], 16),
-            "rx_queue": int(p[4].split(":")[1], 16),
-            "inode": int(p[9]),
-            "drops": int(p[12]),
-        }
-    return out
-
-
-def post(path: str, payload: dict | None = None) -> dict:
-    data = None
-    headers = {}
-    if payload is not None:
-        data = json.dumps(payload).encode()
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(BASE + path, data=data, headers=headers, method="POST")
+def post(path: str, payload: dict) -> dict:
+    req = urllib.request.Request(
+        BASE + path,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
     with urllib.request.urlopen(req) as resp:
         return json.loads(resp.read())
 
 
-def post_retry(path: str, payload: dict | None = None, retries: int = 20) -> dict:
-    import urllib.error
-
+def post_retry(path: str, payload: dict, retries: int = 30) -> dict:
     for _ in range(retries):
         try:
             return post(path, payload)
@@ -59,56 +50,62 @@ def get(path: str) -> dict:
         return json.loads(resp.read())
 
 
+def render(snap: dict) -> None:
+    a = snap["altsvc"]
+    d = snap["decision"]
+    c = snap["client"]
+    h3, h1 = snap["servers"]["h3"], snap["servers"]["http1"]
+    print(
+        f"[{snap['phase']:>16}] alt-svc={a['alpn']} {a['host']}:{a['port']} "
+        f"ma={a['ma_seconds']} valid={a['valid_at_upload_time']} | "
+        f"tried={d['attempted_protocol']} used={d['used_protocol']} | "
+        f"hs={c['handshake']['succeeded']} "
+        f"receipt={c['receipt']['received']} | "
+        f"h3(req={h3['request_count']},bytes={h3['bytes_received']},"
+        f"ok={h3['checksum_ok']},receipt={h3['receipt_sent']}) "
+        f"http1(req={h1['request_count']},bytes={h1['bytes_received']},"
+        f"ok={h1['checksum_ok']})"
+    )
+
+
 def main() -> None:
-    blackout = __import__("sys").argv[1] == "blackout" if len(__import__("sys").argv) > 1 else False
-    post_retry("/drill/reset")
-    start_body = post_retry(
+    scenario = sys.argv[1] if len(sys.argv) > 1 else "normal"
+    post_retry("/drill/reset", {})
+    body = post_retry(
         "/drill/start",
         {
+            "scenario": scenario,
             "file_size": 131072,
-            "chunk_size": 8192,
-            "switch_after_bytes": 32768,
-            "blackout_new_line": blackout,
-            "switch_timeout_seconds": 2.0,
-            "chunk_interval_seconds": 0.03,
+            "handshake_timeout_seconds": 2.0,
+            "receipt_timeout_seconds": 3.0,
         },
     )
-    drill_id = start_body.get("drill_id")
-
-    samples = []
-    for _ in range(40):
-        time.sleep(0.25)
+    drill_id = body["drill_id"]
+    print(f"drill {drill_id} scenario={scenario}")
+    last = None
+    for _ in range(120):
         snap = get("/drill/status")
-        if snap.get("drill_id") == drill_id and snap["phase"] in (
-            "completed",
-            "checksum_failed",
-            "error",
-        ):
+        rendered = json.dumps(snap, sort_keys=True)
+        if rendered != last:
+            render(snap)
+            last = rendered
+        if snap.get("drill_id") == drill_id and snap["phase"] in TERMINAL:
             break
-        samples.append(read_udp_table())
+        time.sleep(0.25)
 
-    status = get("/drill/status")
-    old = status["old_source_port"]
-    new = status["new_source_port"]
-
-    print("=== drill result ===")
-    print("phase           :", status["phase"])
-    print("old/new port    :", old, new)
-    print("stream id       :", status["request_stream_id"])
-    print("switch result   :", status["switch"]["result"])
-    print("client by port  :", status["client_sent_by_port"])
-    print("server by port  :", status["server"]["bytes_received_by_port"])
-    print("checksum_ok     :", status["server"]["checksum_ok"])
-    print("first new byte  :", status["server"]["first_new_line_byte_at"])
-
-    # The two ephemeral client sockets must have existed simultaneously in
-    # the UDP socket table during the drill.
-    seen_ports: set[int] = set()
-    for sample in samples:
-        seen_ports.update(sample.keys())
-    print("old port seen live during drill:", old in seen_ports)
-    print("new port seen live during drill:", new in seen_ports)
-    print("ports differ                    :", old != new and old is not None)
+    snap = get("/drill/status")
+    print()
+    print("=== final result ===")
+    print("phase           :", snap["phase"])
+    print("scenario        :", snap["scenario"])
+    print("package id      :", snap["package_id"])
+    print("used protocol   :", snap["decision"]["used_protocol"])
+    print("fallback reason :", snap["decision"]["fallback_reason"])
+    print("handshake       :", snap["client"]["handshake"])
+    print("receipt         :", snap["client"]["receipt"])
+    print("h3 server       :", snap["servers"]["h3"])
+    print("http1 server    :", snap["servers"]["http1"])
+    print("resend attempted:", snap["client"]["resend_attempted"])
 
 
 if __name__ == "__main__":

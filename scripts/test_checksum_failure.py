@@ -1,63 +1,84 @@
-"""Exercise the server's checksum-failure branch.
+"""Exercise the checksum-failure branch on the HTTP/1.1 fallback path.
 
-Runs a drill with a tampered ``x-expected-sha256`` header; the server must
-answer HTTP 400 and record ``checksum_ok=false`` while still receiving the
-whole upload intact.
+Combines the UDP-blackhole scenario (so the upload is carried by the origin's
+HTTP/1.1 server) with a tampered ``x-expected-sha256`` digest. The origin must
+still receive the whole file intact, record ``checksum_ok=false`` and answer
+HTTP 400; the drill finishes in the ``checksum_failed`` phase.
+
+Only the FastAPI control plane is used, like in ``e2e_verify.py``.
 """
 
 from __future__ import annotations
 
-import asyncio
+import json
 import sys
-from pathlib import Path
+import time
+import urllib.error
+import urllib.request
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from aioquic.h3.connection import H3Connection
-
-from app.drill import DrillParams, DrillRunner
-from app.state import DrillStore
+BASE = "http://127.0.0.1:8000"
 
 
-async def main() -> None:
-    store = DrillStore()
-    params = DrillParams(
-        file_size=16384,
-        chunk_size=4096,
-        switch_after_bytes=8192,
-        blackout_new_line=False,
-        switch_timeout_seconds=2.0,
-        chunk_interval_seconds=0.02,
+def call(method: str, path: str, payload=None) -> tuple[int, dict]:
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(
+        BASE + path,
+        data=data,
+        headers={"Content-Type": "application/json"} if data else {},
+        method=method,
     )
-    runner = DrillRunner(store, params, drill_id="badhash0001")
-    await runner._connect(asyncio.get_running_loop())
-
-    orig_send_headers = H3Connection.send_headers
-
-    def tampered(self, stream_id, headers, end_stream=False):
-        headers = [
-            (k, b"deadbeef" * 8) if k == b"x-expected-sha256" else (k, v)
-            for k, v in headers
-        ]
-        return orig_send_headers(self, stream_id, headers, end_stream)
-
-    H3Connection.send_headers = tampered
     try:
-        await runner._upload()
-        await runner._wait_for_response()
-    finally:
-        H3Connection.send_headers = orig_send_headers
-        if runner._protocol is not None:
-            runner._protocol.close_all_sockets()
+        with urllib.request.urlopen(req) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
 
-    # The drill runs against the server process; judge by the actual HTTP/3
-    # response the client received.
-    print("response status :", runner._response_status)
-    print("response body   :", bytes(runner._response_body).decode())
-    assert runner._response_status == 400
-    assert b'"checksum_ok": false' in bytes(runner._response_body)
-    print("checksum-failure branch OK")
+
+def main() -> int:
+    call("POST", "/drill/reset", {})
+    code, body = call(
+        "POST",
+        "/drill/start",
+        {
+            "scenario": "udp_blackhole",
+            "file_size": 32768,
+            "handshake_timeout_seconds": 1.0,
+            "tamper_checksum": True,
+        },
+    )
+    assert code == 202, (code, body)
+    drill_id = body["drill_id"]
+
+    deadline = time.time() + 30
+    status = {}
+    while time.time() < deadline:
+        status = call("GET", "/drill/status")[1]
+        if status.get("drill_id") == drill_id and status["phase"] in (
+            "completed",
+            "unconfirmed",
+            "checksum_failed",
+            "error",
+        ):
+            break
+        time.sleep(0.2)
+
+    print("phase            :", status["phase"])
+    print("used protocol    :", status["decision"]["used_protocol"])
+    h1 = status["servers"]["http1"]
+    print("http1 bytes      :", h1["bytes_received"])
+    print("http1 checksum_ok:", h1["checksum_ok"])
+    print("http1 status     :", h1["response_status"])
+    print("receipt status   :", status["client"]["receipt"]["status"])
+
+    assert status["phase"] == "checksum_failed"
+    assert status["decision"]["used_protocol"] == "http1"
+    assert h1["bytes_received"] == 32768, "whole file still received"
+    assert h1["checksum_ok"] is False
+    assert h1["response_status"] == 400
+    assert status["client"]["receipt"]["status"] == 400
+    print("HTTP/1.1 checksum-failure branch OK")
+    return 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(main())
